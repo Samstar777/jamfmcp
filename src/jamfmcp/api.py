@@ -8,6 +8,7 @@ from fastmcp import Context
 
 from jamfmcp.jamfsdk import ApiClientCredentialsProvider, AsyncJamfProClient
 from jamfmcp.jamfsdk.clients.pro_api.pagination import FilterField
+from jamfmcp.jamfsdk.models.pro.apps import IGNORED_APPS
 
 logger = logging.getLogger(__name__)
 
@@ -960,6 +961,128 @@ class JamfApi:
             "get", f"v3/computers-inventory/{str(computer_id)}/view-device-lock-pin"
         )
         return response.json()
+
+    async def get_all_applications(
+        self,
+        ignore_system_apps: bool = True,
+        serial_number: str | None = None,
+    ) -> list[dict]:
+        """
+        Get all applications from computer inventory.
+
+        Retrieves application data from all computers or a specific computer
+        by serial number. Can optionally filter out system applications.
+
+        :param ignore_system_apps: Whether to exclude system/built-in applications
+        :type ignore_system_apps: bool
+        :param serial_number: Optional serial number to filter to a specific computer
+        :type serial_number: str | None
+        :return: List of application information dictionaries
+        :rtype: list[dict]
+        :raises ConnectionError: If API request fails
+        :raises ValueError: If data processing fails
+        """
+        if serial_number:
+            resp = await self.client.pro_api.get_computer_inventory_v1(
+                sections=["APPLICATIONS"],
+                filter_expression=FilterField("hardware.serialNumber").eq(serial_number),
+            )
+        else:
+            resp = await self.client.pro_api.get_computer_inventory_v1(sections=["APPLICATIONS"])
+
+        apps = []
+        for computer in resp:
+            for app in computer.applications:
+                if ignore_system_apps and app.name in IGNORED_APPS:
+                    continue
+                apps.append(app.model_dump())
+
+        return apps
+
+    async def get_app_installers_catalog(self) -> list[dict[str, Any]]:
+        """
+        Get the full catalog of available App Installers from Jamf Pro.
+
+        Retrieves all available app installer titles that can be deployed
+        through the Jamf App Installers feature.
+
+        :return: List of app installer catalog entries including titles, IDs, and metadata
+        :rtype: list[dict[str, Any]]
+        :raises ConnectionError: If API request fails
+        :raises ValueError: If data processing fails
+        """
+        resp = await self.client.async_pro_api_request(
+            "get", "v1/app-installers/titles", query_params={"page-size": 999}
+        )
+        data = resp.json()
+        return data.get("results")
+
+    async def get_app_installer_details(self, app_id: str) -> dict[str, Any]:
+        """
+        Get detailed information about a specific App Installer title.
+
+        :param app_id: ID of the app installer title
+        :type app_id: str
+        :return: App installer details including versions, requirements, and metadata
+        :rtype: dict[str, Any]
+        :raises ConnectionError: If API request fails
+        :raises ValueError: If data processing fails
+        """
+        resp = await self.client.async_pro_api_request("get", f"v1/app-installers/titles/{app_id}")
+        return resp.json()
+
+    async def get_deployed_app_installers(self) -> list[dict[str, Any]]:
+        """
+        Get list of all deployed App Installers.
+
+        Retrieves all app installer deployments configured in Jamf Pro,
+        including their deployment settings and target scope.
+
+        :return: List of app installer deployment information
+        :rtype: list[dict[str, Any]]
+        :raises ConnectionError: If API request fails
+        :raises ValueError: If data processing fails
+        """
+        resp = await self.client.async_pro_api_request(
+            "get", "v1/app-installers/deployments", query_params={"page-size": 999}
+        )
+        data = resp.json()
+        return data.get("results")
+
+    async def get_deployed_app_installer_details(self, deployment_id: str) -> dict[str, Any]:
+        """
+        Get detailed information about a specific App Installer deployment.
+
+        :param deployment_id: ID of the app installer deployment
+        :type deployment_id: str
+        :return: Deployment details including scope, settings, and configuration
+        :rtype: dict[str, Any]
+        :raises ConnectionError: If API request fails
+        :raises ValueError: If data processing fails
+        """
+        resp = await self.client.async_pro_api_request(
+            "get", f"v1/app-installers/deployments/{deployment_id}"
+        )
+        return resp.json()
+
+    async def get_installation_summary(self, deployment_id: str) -> dict[str, Any]:
+        """
+        Get installation summary for a specific App Installer deployment.
+
+        Retrieves a summary of installation status across all targeted computers
+        for the specified app installer deployment.
+
+        :param deployment_id: ID of the app installer deployment
+        :type deployment_id: str
+        :return: Installation summary including success, failure, and pending counts
+        :rtype: dict[str, Any]
+        :raises ConnectionError: If API request fails
+        :raises ValueError: If data processing fails
+        """
+        resp = await self.client.async_pro_api_request(
+            "get", f"v1/app-installers/deployments/{deployment_id}/installation-summary"
+        )
+        return resp.json()
 
     async def close(self) -> None:
         """
