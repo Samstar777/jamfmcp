@@ -9,7 +9,7 @@ from typing import Any
 import asyncclick as click
 
 from jamfmcp.__about__ import __version__
-from jamfmcp.auth import JamfAuth
+from jamfmcp.jamfsdk import ApiClientCredentialsProvider, AsyncJamfProClient
 
 CONTEXT_SETTINGS = dict(help_option_names=["-h", "--help"])
 
@@ -35,22 +35,17 @@ async def validate_jamf_connection(url: str, credentials: dict[str, str]) -> boo
     :return: True if connection is valid
     :rtype: bool
     """
+    # Simple API call to verify connection
+    # Note: pro_api_request already prepends /api/ to the resource path
     try:
-        auth = JamfAuth(
+        async with AsyncJamfProClient(
             server=url,
-            client_id=credentials["JAMF_CLIENT_ID"],
-            client_secret=credentials["JAMF_CLIENT_SECRET"],
-        )
-
-        # Test connection
-        from jamfmcp.jamfsdk import JamfProClient
-
-        async with JamfProClient(
-            server=auth.server, credentials=auth.get_credentials_provider()
+            credentials=ApiClientCredentialsProvider(
+                client_id=credentials["JAMF_CLIENT_ID"],
+                client_secret=credentials["JAMF_CLIENT_SECRET"],
+            ),
         ) as client:
-            # Simple API call to verify connection
-            # Note: pro_api_request already prepends /api/ to the resource path
-            response = await client.pro_api_request("get", "v1/auth")
+            response = await client.async_pro_api_request("get", "v1/auth")
             return response.status_code == 200
     except Exception as e:
         click.echo(click.style(f"Connection failed: {str(e)}", fg="red"))

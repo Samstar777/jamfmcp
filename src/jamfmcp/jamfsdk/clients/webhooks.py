@@ -1,11 +1,12 @@
 import asyncio
+import concurrent.futures
 import inspect
 import random
 import string
 import time
 import uuid
 from functools import lru_cache
-from typing import Iterator, Type, Union, cast
+from typing import AsyncIterator, Iterator, Type, cast
 
 import httpx
 
@@ -27,8 +28,7 @@ class WebhooksClient:
         url: str,
         max_concurrency: int = 10,
     ):
-        """
-        A client for simulating webhooks to an HTTP server.
+        """A client for simulating webhooks to an HTTP server.
 
         :param url: The full URL the client will send webhooks to. Include the scheme, port, and path.
         :type url: str
@@ -39,48 +39,20 @@ class WebhooksClient:
         """
         self.url = url
         self.max_concurrency = max_concurrency
-        self._session = None
-        self._session_lock = asyncio.Lock()
-
-    async def _get_session(self) -> httpx.AsyncClient:
-        """
-        Get or create an httpx AsyncClient.
-
-        :return: An httpx AsyncClient instance.
-        :rtype: httpx.AsyncClient
-        """
-        async with self._session_lock:
-            if self._session is None or self._session.is_closed:
-                limits = httpx.Limits(
-                    max_connections=self.max_concurrency,
-                    max_keepalive_connections=self.max_concurrency,
-                )
-                self._session = httpx.AsyncClient(limits=limits)
-            return self._session
-
-    async def close(self) -> None:
-        """
-        Close the httpx session.
-        """
-        if self._session and not self._session.is_closed:
-            await self._session.aclose()
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, exc_type, exc_val, exc_tb):
-        await self.close()
+        limits = httpx.Limits(
+            max_connections=max_concurrency, max_keepalive_connections=max_concurrency
+        )
+        self.session = httpx.Client(limits=limits)
 
     @staticmethod
     def _batch(
-        generator: Union[WebhookGenerator, Type[WebhookGenerator]], count: int
+        generator: WebhookGenerator | Type[WebhookGenerator], count: int
     ) -> Iterator[webhooks.WebhookModel]:
         for _ in range(count):
             yield generator.build()
 
-    async def send_webhook(self, webhook: webhooks.WebhookModel) -> httpx.Response:
-        """
-        Send a single webhook in an HTTP POST request to the configured URL.
+    def send_webhook(self, webhook: webhooks.WebhookModel) -> httpx.Response:
+        """Send a single webhook in an HTTP POST request to the configured URL.
 
         :param webhook: The webhook object that will be serialized to JSON.
         :type webhook: ~webhooks.WebhookModel
@@ -88,20 +60,19 @@ class WebhooksClient:
         :return: `httpx Response <https://www.python-httpx.org/api/#response>`_ object
         :rtype: httpx.Response
         """
-        session = await self._get_session()
-        headers = {"Content-Type": "application/json"}
-        data = webhook.model_dump_json()
-
-        response = await session.post(self.url, headers=headers, data=data)
+        response = self.session.post(
+            self.url,
+            headers={"Content-Type": "application/json"},
+            content=webhook.model_dump_json(),
+        )
         return response
 
-    async def fire(
+    def fire(
         self,
         webhook: Type[webhooks.WebhookModel],
         count: int = 1,
     ) -> Iterator[httpx.Response]:
-        """
-        Send one or more randomized webhooks to the configured URL using a webhook model. This
+        """Send one or more randomized webhooks to the configured URL using a webhook model. This
         method will automatically make the requests concurrently up to the configured max concurrency.
 
         :param webhook: A webhook model. This must be the ``type`` and not an instantiated object.
@@ -116,22 +87,106 @@ class WebhooksClient:
         :rtype: Iterator[httpx.Response]
         """
         generator = get_webhook_generator(webhook)
-        webhooks_to_send = list(self._batch(generator=generator, count=count))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=self.max_concurrency) as executor:
+            executor_results = executor.map(
+                self.send_webhook, self._batch(generator=generator, count=count)
+            )
+
+        for result in executor_results:
+            yield result
+
+
+class AsyncWebhooksClient:
+    def __init__(
+        self,
+        url: str,
+        max_concurrency: int = 10,
+    ):
+        """An async client for simulating webhooks to an HTTP server.
+
+        :param url: The full URL the client will send webhooks to. Include the scheme, port, and path.
+        :type url: str
+
+        :param max_concurrency: The maximum number of connections the client will make when sending
+            webhooks to the given URL (defaults to `10`).
+        :type max_concurrency: int
+        """
+        self.url = url
+        self.max_concurrency = max_concurrency
+        limits = httpx.Limits(
+            max_connections=max_concurrency, max_keepalive_connections=max_concurrency
+        )
+        self.async_client = httpx.AsyncClient(limits=limits)
+
+    async def __aenter__(self):
+        """Async context manager entry."""
+        return self
+
+    async def __aexit__(self, exc_type, exc_val, exc_tb):
+        """Async context manager exit."""
+        await self.async_client.aclose()
+
+    @staticmethod
+    def _batch(
+        generator: WebhookGenerator | Type[WebhookGenerator], count: int
+    ) -> Iterator[webhooks.WebhookModel]:
+        """Generate a batch of webhook models."""
+        for _ in range(count):
+            yield generator.build()
+
+    async def send_webhook(self, webhook: webhooks.WebhookModel) -> httpx.Response:
+        """Send a single webhook in an HTTP POST request to the configured URL asynchronously.
+
+        :param webhook: The webhook object that will be serialized to JSON.
+        :type webhook: ~webhooks.WebhookModel
+
+        :return: `httpx Response <https://www.python-httpx.org/api/#response>`_ object
+        :rtype: httpx.Response
+        """
+        response = await self.async_client.post(
+            self.url,
+            headers={"Content-Type": "application/json"},
+            content=webhook.model_dump_json(),
+        )
+        return response
+
+    async def fire(
+        self,
+        webhook: Type[webhooks.WebhookModel],
+        count: int = 1,
+    ) -> AsyncIterator[httpx.Response]:
+        """Send one or more randomized webhooks to the configured URL using a webhook model asynchronously.
+        This method will automatically make the requests concurrently up to the configured max concurrency.
+
+        :param webhook: A webhook model. This must be the ``type`` and not an instantiated object.
+        :type webhook: Type[webhooks.WebhookModel]
+
+        :param count: The number of webhook events to send (defaults to `1`).
+        :type count: int
+
+        :return: An async iterator that will yield
+            `httpx Response <https://www.python-httpx.org/api/#response>`_ object
+            objects.
+        :rtype: AsyncIterator[httpx.Response]
+        """
+        generator = get_webhook_generator(webhook)
+        webhooks_list = list(self._batch(generator=generator, count=count))
 
         # Create semaphore to limit concurrency
         semaphore = asyncio.Semaphore(self.max_concurrency)
 
-        async def _send_with_semaphore(webhook_data):
+        async def bounded_send(wh):
+            """Send webhook with semaphore limit."""
             async with semaphore:
-                return await self.send_webhook(webhook_data)
+                return await self.send_webhook(wh)
 
-        # Execute all webhook sends concurrently
-        tasks = [_send_with_semaphore(webhook_data) for webhook_data in webhooks_to_send]
-        results = await asyncio.gather(*tasks, return_exceptions=True)
+        # Create tasks for all webhooks
+        tasks = [bounded_send(wh) for wh in webhooks_list]
+
+        # Execute all tasks concurrently
+        results = await asyncio.gather(*tasks)
 
         for result in results:
-            if isinstance(result, Exception):
-                raise result
             yield result
 
 
@@ -163,13 +218,12 @@ def get_webhook_generator(model: Type[webhooks.WebhookModel], **kwargs) -> Type[
     if not kwargs:
         kwargs = {}
 
+    # Explicitly set __check_model__ to False to avoid deprecation warnings
+    kwargs.setdefault("__check_model__", False)
+
     return cast(
         "Type[WebhookGenerator]",
-        type(
-            model.__name__ + "Generator",
-            (WebhookGenerator,),
-            {"__model__": model, **kwargs},
-        ),
+        type(model.__name__ + "Generator", (WebhookGenerator,), {"__model__": model, **kwargs}),
     )
 
 
@@ -183,10 +237,7 @@ def _load_webhook_generators():
         if not inspect.isclass(cls) or not issubclass(cls, webhooks.WebhookModel):
             continue
 
-        attrs: dict = {
-            "__set_as_default_factory_for_type__": True,
-            "__faker__": Faker(),
-        }
+        attrs: dict = {"__set_as_default_factory_for_type__": True, "__faker__": Faker()}
 
         if issubclass(cls, webhooks.WebhookData):
             attrs["eventTimestamp"] = Use(epoch)

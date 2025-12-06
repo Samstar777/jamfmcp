@@ -1,11 +1,12 @@
 import logging
+import os
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 from fastmcp import Context
 
-from jamfmcp.auth import JamfAuth
-from jamfmcp.jamfsdk import JamfProClient
+from jamfmcp.jamfsdk import ApiClientCredentialsProvider, AsyncJamfProClient
 from jamfmcp.jamfsdk.clients.pro_api.pagination import FilterField
 
 logger = logging.getLogger(__name__)
@@ -20,27 +21,98 @@ class JamfApi:
     All methods are async and use the JamfProClient for authenticated requests.
     """
 
-    def __init__(self, auth: JamfAuth) -> None:
+    def __init__(
+        self,
+        server: str | None = None,
+        client_id: str | None = None,
+        client_secret: str | None = None,
+    ) -> None:
         """
         Initialize the JamfApi client with authentication.
 
-        :param auth: JamfAuth instance for authentication
-        :type auth: JamfAuth
+        Parameters can be provided directly or will be read from environment variables:
+        - JAMF_URL: Jamf Pro server URL
+        - JAMF_CLIENT_ID: Client ID for OAuth
+        - JAMF_CLIENT_SECRET: Client secret for OAuth
+
+        :param server: Jamf Pro server URL
+        :type server: str | None
+        :param client_id: Client ID for OAuth
+        :type client_id: str | None
+        :param client_secret: Client secret for OAuth
+        :type client_secret: str | None
+        :raises ValueError: If required credentials are missing
         """
-        self.auth = auth
-        self.server = auth.server
-        self.credentials = auth.get_credentials_provider()
+        raw_server = server or os.getenv("JAMF_URL")
+        if not raw_server:
+            raise ValueError("Jamf Pro server URL not provided. Set JAMF_URL environment variable.")
+        self.server = self._parse_server_url(raw_server)
+        self.client_id = client_id or os.getenv("JAMF_CLIENT_ID")
+        self.client_secret = client_secret or os.getenv("JAMF_CLIENT_SECRET")
+
+        if not self.client_id or not self.client_secret:
+            raise ValueError(
+                "Client credentials not provided. "
+                "Set JAMF_CLIENT_ID and JAMF_CLIENT_SECRET environment variables."
+            )
+
+        self.client = AsyncJamfProClient(
+            self.server, ApiClientCredentialsProvider(self.client_id, self.client_secret)
+        )
+
+    @staticmethod
+    def _parse_server_url(url: str) -> str:
+        """
+        Parse the Jamf URL to ensure it's in the correct format.
+
+        The jamf-pro-sdk expectes the server parameter to be the FQDN,
+        not a full URL.
+
+        :param url: The URL to parse
+        :type url: str
+        :return: The FQDN or netloc portion of the URL
+        :rtype: str
+        """
+        if not url:
+            return ""
+
+        url = url.strip()  # Remove leading/trailing whitespace
+
+        if not url.startswith(("http://", "https://")):
+            # If no protocol, assume it's already just the domain
+            return url
+
+        parsed = urlparse(url)
+        return parsed.netloc or parsed.path
+
+    async def _get_user_id(self, email_address: str) -> str:
+        resp = await self.client.async_classic_api_request("get", f"users/email/{email_address}")
+        response = resp.json()
+        users = response.get("users")
+        if not users:
+            raise ValueError(f"No user found with email address: {email_address}")
+
+        user_id = users[0].get("id")
+        return str(user_id)
 
     async def get_serial_for_user(
         self, email_address: str, ctx: Context | None = None
-    ) -> str | None:
+    ) -> list | None:
         """
         Retrieve the serial number of a computer assigned to a user by email address.
 
+        .. important::
+
+            Response from Classic API when finding computers by **email address** is not reliable as it
+            does not consistently return an array of objects if a user has multiple machines assigned to them.
+
+            We handle this by making an additional call to the Classic API searching by user ID instead, but be sure
+            to always double check responses from your AI agents.
+
         :param email_address: The email address of the user
         :type email_address: str
-        :return: The serial number (name) of the first assigned computer, or None if not found
-        :rtype: str | None
+        :return: The serial number (name) of assigned computer(s), or None if not found
+        :rtype: list | None
         :raises ValueError: If email address is invalid or user not found
         :raises ConnectionError: If API request fails
         """
@@ -48,34 +120,18 @@ class JamfApi:
             await ctx.debug(f"Looking up user by email: {email_address}")
 
         try:
-            async with JamfProClient(self.server, self.credentials) as client:
-                resp = await client.classic_api_request("get", f"users/email/{email_address}")
-                response = await client.parse_json_response(resp)
+            user_id = await self._get_user_id(email_address)
+        except ValueError:
+            raise
 
-                # Check if users list exists and is not empty
-                users = response.get("users", [])
-                if not users:
-                    logger.warning(f"No user found with email address: {email_address}")
-                    raise ValueError(f"No user found with email address: {email_address}")
+        try:
+            resp = await self.client.async_classic_api_request("get", f"users/id/{user_id}")
+            response = resp.json()
 
-                jss_user = users[0]
-                links = jss_user.get("links", [])
-
-                # Search for assigned computers
-                for link in links:
-                    computers = link.get("computer")
-                    if computers:  # list of dict
-                        for c in computers:
-                            serial = c.get("name")
-                            if serial:
-                                if ctx:
-                                    await ctx.debug(
-                                        f"Found serial {serial} linked to user {email_address}",
-                                        extra={"serial": serial, "email": email_address},
-                                    )
-                                logger.info(f"Found serial {serial} for user {email_address}")
-                                return serial
-
+            jss_user = response.get("user")
+            links = jss_user.get("links", {})
+            computers = links.get("computers", [])
+            if not computers:
                 # No computers found for user
                 if ctx:
                     await ctx.warning(
@@ -84,6 +140,21 @@ class JamfApi:
                     )
                 logger.warning(f"No assigned computers found for user: {email_address}")
                 return None
+
+            # Search for assigned computers -- account for multiple assignments
+            serials = []
+            for c in computers:
+                serial = c.get("name")
+                if serial:
+                    if ctx:
+                        await ctx.debug(
+                            f"Found serial {serial} linked to user {email_address}",
+                            extra={"serial": serial, "email": email_address},
+                        )
+                    logger.info(f"Found serial {serial} for user {email_address}")
+                    serials.append(serial)
+
+            return serials
 
         except (httpx.HTTPError, ConnectionError, TimeoutError) as e:
             logger.error(
@@ -120,32 +191,31 @@ class JamfApi:
         if ctx:
             await ctx.debug(f"Fetching computer inventory (serial={serial}, id={computer_id})")
 
-        async with JamfProClient(self.server, self.credentials) as client:
-            if serial:
-                computers = await client.pro_api.get_computer_inventory_v1(
-                    sections=sections or ["ALL"],
-                    filter_expression=FilterField("hardware.serialNumber").eq(serial),
-                    return_generator=False,
-                )
-                if not computers:
-                    if ctx:
-                        await ctx.error(
-                            f"No computer found with serial {serial}", extra={"serial": serial}
-                        )
-                    raise ValueError(f"No computer found with serial number: {serial}")
+        if serial:
+            computers = await self.client.pro_api.get_computer_inventory_v1(
+                sections=sections or ["ALL"],
+                filter_expression=FilterField("hardware.serialNumber").eq(serial),
+                return_generator=False,
+            )
+            if not computers:
                 if ctx:
-                    await ctx.debug(
-                        f"Found computer inventory for serial {serial}",
-                        extra={"serial": serial, "computer_id": computers[0].id},
+                    await ctx.error(
+                        f"No computer found with serial {serial}", extra={"serial": serial}
                     )
-                return computers[0].model_dump()
-            elif computer_id:
-                computer_resp = await client.pro_api_request(
-                    "get", f"v1/computers-inventory-detail/{computer_id}"
+                raise ValueError(f"No computer found with serial number: {serial}")
+            if ctx:
+                await ctx.debug(
+                    f"Found computer inventory for serial {serial}",
+                    extra={"serial": serial, "computer_id": computers[0].id},
                 )
-                return await client.parse_json_response(computer_resp)
-            else:
-                raise ValueError("Either serial or computer_id must be provided")
+            return computers[0].model_dump()
+        elif computer_id:
+            computer_resp = await self.client.async_pro_api_request(
+                "get", f"v1/computers-inventory-detail/{computer_id}"
+            )
+            return computer_resp.json()
+        else:
+            raise ValueError("Either serial or computer_id must be provided")
 
     async def get_computer_history(
         self, computer_id: str | int, ctx: Context | None = None
@@ -164,24 +234,23 @@ class JamfApi:
             await ctx.debug(f"Fetching computer history for ID {computer_id}")
 
         try:
-            async with JamfProClient(self.server, self.credentials) as client:
-                history = await client.classic_api_request(
-                    "get", f"computerhistory/id/{computer_id}"
+            history = await self.client.async_classic_api_request(
+                "get", f"computerhistory/id/{computer_id}"
+            )
+            response = history.json()
+
+            if ctx:
+                history_data = response.get("computer_history", {})
+                await ctx.debug(
+                    f"Retrieved history with {len(history_data.get('policies_completed', []))} completed policies",
+                    extra={
+                        "computer_id": computer_id,
+                        "policy_count": len(history_data.get("policies_completed", [])),
+                        "command_count": len(history_data.get("commands_completed", [])),
+                    },
                 )
-                response = await client.parse_json_response(history)
 
-                if ctx:
-                    history_data = response.get("computer_history", {})
-                    await ctx.debug(
-                        f"Retrieved history with {len(history_data.get('policies_completed', []))} completed policies",
-                        extra={
-                            "computer_id": computer_id,
-                            "policy_count": len(history_data.get("policies_completed", [])),
-                            "command_count": len(history_data.get("commands_completed", [])),
-                        },
-                    )
-
-                return response.get("computer_history", {})
+            return response.get("computer_history", {})
 
         except (httpx.HTTPError, ConnectionError, TimeoutError) as e:
             logger.error(
@@ -216,12 +285,11 @@ class JamfApi:
         :raises ValueError: If data processing fails (handled and returned as error dict)
         """
         try:
-            async with JamfProClient(self.server, self.credentials) as client:
-                status = await client.pro_api_request(
-                    "get",
-                    f"v1/conditional-access/device-compliance-information/computer/{computer_id}",
-                )
-                return await client.parse_json_response(status)
+            status = await self.client.async_pro_api_request(
+                "get",
+                f"v1/conditional-access/device-compliance-information/computer/{computer_id}",
+            )
+            return status.json()
 
         except (httpx.HTTPError, ConnectionError, TimeoutError) as e:
             logger.error(
@@ -272,21 +340,20 @@ class JamfApi:
                 f"Searching computers with filter={filter_expression is not None}, page_size={page_size}"
             )
 
-        async with JamfProClient(self.server, self.credentials) as client:
-            computers = await client.pro_api.get_computer_inventory_v1(
-                sections=sections or ["GENERAL"],
-                filter_expression=filter_expression,
-                page_size=page_size,
-                return_generator=False,
+        computers = await self.client.pro_api.get_computer_inventory_v1(
+            sections=sections or ["GENERAL"],
+            filter_expression=filter_expression,
+            page_size=page_size,
+            return_generator=False,
+        )
+
+        if ctx:
+            await ctx.debug(
+                f"Computer search returned {len(computers)} results",
+                extra={"result_count": len(computers), "page_size": page_size},
             )
 
-            if ctx:
-                await ctx.debug(
-                    f"Computer search returned {len(computers)} results",
-                    extra={"result_count": len(computers), "page_size": page_size},
-                )
-
-            return [computer.model_dump() for computer in computers]
+        return [computer.model_dump() for computer in computers]
 
     async def get_jcds_files(self) -> list[dict[str, Any]]:
         """
@@ -297,9 +364,8 @@ class JamfApi:
         :raises ConnectionError: If API request fails
         :raises ValueError: If data processing fails
         """
-        async with JamfProClient(self.server, self.credentials) as client:
-            files = await client.pro_api.get_jcds_files_v1()
-            return [file.model_dump() for file in files]
+        files = await self.client.pro_api.get_jcds_files_v1()
+        return [file.model_dump() for file in files]
 
     async def get_policies(self) -> list[dict[str, Any]]:
         """
@@ -310,10 +376,9 @@ class JamfApi:
         :raises ConnectionError: If API request fails
         :raises ValueError: If data processing fails
         """
-        async with JamfProClient(self.server, self.credentials) as client:
-            response = await client.classic_api_request("get", "policies")
-            data = await client.parse_json_response(response)
-            return data.get("policies", [])
+        response = await self.client.async_classic_api_request("get", "policies")
+        data = response.json()
+        return data.get("policies", [])
 
     async def get_policy_details(self, policy_id: int) -> dict[str, Any]:
         """
@@ -327,10 +392,9 @@ class JamfApi:
         :raises ValueError: If data processing fails
         """
 
-        async with JamfProClient(self.server, self.credentials) as client:
-            response = await client.classic_api_request("get", f"policies/id/{policy_id}")
-            data = await client.parse_json_response(response)
-            return data.get("policy", {})
+        response = await self.client.async_classic_api_request("get", f"policies/id/{policy_id}")
+        data = response.json()
+        return data.get("policy", {})
 
     async def get_configuration_profiles(self) -> list[dict[str, Any]]:
         """
@@ -342,10 +406,9 @@ class JamfApi:
         :raises ValueError: If data processing fails
         """
 
-        async with JamfProClient(self.server, self.credentials) as client:
-            response = await client.classic_api_request("get", "osxconfigurationprofiles")
-            data = await client.parse_json_response(response)
-            return data.get("os_x_configuration_profiles", [])
+        response = await self.client.async_classic_api_request("get", "osxconfigurationprofiles")
+        data = response.json()
+        return data.get("os_x_configuration_profiles", [])
 
     async def get_profile_details(self, profile_id: int) -> dict[str, Any]:
         """
@@ -359,12 +422,11 @@ class JamfApi:
         :raises ValueError: If data processing fails
         """
 
-        async with JamfProClient(self.server, self.credentials) as client:
-            response = await client.classic_api_request(
-                "get", f"osxconfigurationprofiles/id/{profile_id}"
-            )
-            data = await client.parse_json_response(response)
-            return data.get("os_x_configuration_profile", {})
+        response = await self.client.async_classic_api_request(
+            "get", f"osxconfigurationprofiles/id/{profile_id}"
+        )
+        data = response.json()
+        return data.get("os_x_configuration_profile", {})
 
     async def get_extension_attributes(self) -> list[dict[str, Any]]:
         """
@@ -375,11 +437,9 @@ class JamfApi:
         :raises ConnectionError: If API request fails
         :raises ValueError: If data processing fails
         """
-
-        async with JamfProClient(self.server, self.credentials) as client:
-            response = await client.classic_api_request("get", "computerextensionattributes")
-            data = await client.parse_json_response(response)
-            return data.get("computer_extension_attributes", [])
+        response = await self.client.async_classic_api_request("get", "computerextensionattributes")
+        data = response.json()
+        return data.get("computer_extension_attributes", [])
 
     async def get_smart_groups(self) -> list[dict[str, Any]]:
         """
@@ -390,11 +450,9 @@ class JamfApi:
         :raises ConnectionError: If API request fails
         :raises ValueError: If data processing fails
         """
-
-        async with JamfProClient(self.server, self.credentials) as client:
-            response = await client.classic_api_request("get", "computergroups")
-            data = await client.parse_json_response(response)
-            return data.get("computer_groups", [])
+        response = await self.client.async_classic_api_request("get", "computergroups")
+        data = response.json()
+        return data.get("computer_groups", [])
 
     async def get_group_details(self, group_id: int) -> dict[str, Any]:
         """
@@ -407,11 +465,11 @@ class JamfApi:
         :raises ConnectionError: If API request fails
         :raises ValueError: If data processing fails
         """
-
-        async with JamfProClient(self.server, self.credentials) as client:
-            response = await client.classic_api_request("get", f"computergroups/id/{group_id}")
-            data = await client.parse_json_response(response)
-            return data.get("computer_group", {})
+        response = await self.client.async_classic_api_request(
+            "get", f"computergroups/id/{group_id}"
+        )
+        data = response.json()
+        return data.get("computer_group", {})
 
     async def get_scripts(self) -> list[dict[str, Any]]:
         """
@@ -422,10 +480,9 @@ class JamfApi:
         :raises ConnectionError: If API request fails
         :raises ValueError: If data processing fails
         """
-        async with JamfProClient(self.server, self.credentials) as client:
-            response = await client.classic_api_request("get", "scripts")
-            data = await client.parse_json_response(response)
-            return data.get("scripts", [])
+        response = await self.client.async_classic_api_request("get", "scripts")
+        data = response.json()
+        return data.get("scripts", [])
 
     async def get_script_details(self, script_id: int) -> dict[str, Any]:
         """
@@ -438,10 +495,9 @@ class JamfApi:
         :raises ConnectionError: If API request fails
         :raises ValueError: If data processing fails
         """
-        async with JamfProClient(self.server, self.credentials) as client:
-            response = await client.classic_api_request("get", f"scripts/id/{script_id}")
-            data = await client.parse_json_response(response)
-            return data.get("script", {})
+        response = await self.client.async_classic_api_request("get", f"scripts/id/{script_id}")
+        data = response.json()
+        return data.get("script", {})
 
     async def get_packages(self) -> list[dict[str, Any]]:
         """
@@ -452,9 +508,8 @@ class JamfApi:
         :raises ConnectionError: If API request fails
         :raises ValueError: If data processing fails
         """
-        async with JamfProClient(self.server, self.credentials) as client:
-            response = await client.pro_api.get_packages_v1()
-            return [p.model_dump() for p in response]
+        response = await self.client.pro_api.get_packages_v1()
+        return [p.model_dump() for p in response]
 
     async def get_package_details(self, package_id: int) -> dict[str, Any]:
         """
@@ -467,10 +522,9 @@ class JamfApi:
         :raises ConnectionError: If API request fails
         :raises ValueError: If data processing fails
         """
-        async with JamfProClient(self.server, self.credentials) as client:
-            response = await client.classic_api_request("get", f"packages/id/{package_id}")
-            data = await client.parse_json_response(response)
-            return data.get("package", {})
+        response = await self.client.async_classic_api_request("get", f"packages/id/{package_id}")
+        data = response.json()
+        return data.get("package", {})
 
     async def get_users(self) -> list[dict[str, Any]]:
         """
@@ -481,10 +535,9 @@ class JamfApi:
         :raises ConnectionError: If API request fails
         :raises ValueError: If data processing fails
         """
-        async with JamfProClient(self.server, self.credentials) as client:
-            response = await client.classic_api_request("get", "users")
-            data = await client.parse_json_response(response)
-            return data.get("users", [])
+        response = await self.client.async_classic_api_request("get", "users")
+        data = response.json()
+        return data.get("users", [])
 
     async def get_user_details(self, user_id: int) -> dict[str, Any]:
         """
@@ -497,10 +550,9 @@ class JamfApi:
         :raises ConnectionError: If API request fails
         :raises ValueError: If data processing fails
         """
-        async with JamfProClient(self.server, self.credentials) as client:
-            response = await client.classic_api_request("get", f"users/id/{user_id}")
-            data = await client.parse_json_response(response)
-            return data.get("user", {})
+        response = await self.client.async_classic_api_request("get", f"users/id/{user_id}")
+        data = response.json()
+        return data.get("user", {})
 
     async def get_user_groups(self) -> list[dict[str, Any]]:
         """
@@ -511,10 +563,9 @@ class JamfApi:
         :raises ConnectionError: If API request fails
         :raises ValueError: If data processing fails
         """
-        async with JamfProClient(self.server, self.credentials) as client:
-            response = await client.classic_api_request("get", "usergroups")
-            data = await client.parse_json_response(response)
-            return data.get("user_groups", [])
+        response = await self.client.async_classic_api_request("get", "usergroups")
+        data = response.json()
+        return data.get("user_groups", [])
 
     async def get_user_group_details(self, group_id: int) -> dict[str, Any]:
         """
@@ -527,10 +578,9 @@ class JamfApi:
         :raises ConnectionError: If API request fails
         :raises ValueError: If data processing fails
         """
-        async with JamfProClient(self.server, self.credentials) as client:
-            response = await client.classic_api_request("get", f"usergroups/id/{group_id}")
-            data = await client.parse_json_response(response)
-            return data.get("user_group", {})
+        response = await self.client.async_classic_api_request("get", f"usergroups/id/{group_id}")
+        data = response.json()
+        return data.get("user_group", {})
 
     async def get_buildings(self) -> list[dict[str, Any]]:
         """
@@ -541,10 +591,9 @@ class JamfApi:
         :raises ConnectionError: If API request fails
         :raises ValueError: If data processing fails
         """
-        async with JamfProClient(self.server, self.credentials) as client:
-            response = await client.classic_api_request("get", "buildings")
-            data = await client.parse_json_response(response)
-            return data.get("buildings", [])
+        response = await self.client.async_classic_api_request("get", "buildings")
+        data = response.json()
+        return data.get("buildings", [])
 
     async def get_building_details(self, building_id: int) -> dict[str, Any]:
         """
@@ -557,10 +606,9 @@ class JamfApi:
         :raises ConnectionError: If API request fails
         :raises ValueError: If data processing fails
         """
-        async with JamfProClient(self.server, self.credentials) as client:
-            response = await client.classic_api_request("get", f"buildings/id/{building_id}")
-            data = await client.parse_json_response(response)
-            return data.get("building", {})
+        response = await self.client.async_classic_api_request("get", f"buildings/id/{building_id}")
+        data = response.json()
+        return data.get("building", {})
 
     async def get_departments(self) -> list[dict[str, Any]]:
         """
@@ -571,10 +619,9 @@ class JamfApi:
         :raises ConnectionError: If API request fails
         :raises ValueError: If data processing fails
         """
-        async with JamfProClient(self.server, self.credentials) as client:
-            response = await client.classic_api_request("get", "departments")
-            data = await client.parse_json_response(response)
-            return data.get("departments", [])
+        response = await self.client.async_classic_api_request("get", "departments")
+        data = response.json()
+        return data.get("departments", [])
 
     async def get_department_details(self, department_id: int) -> dict[str, Any]:
         """
@@ -587,10 +634,11 @@ class JamfApi:
         :raises ConnectionError: If API request fails
         :raises ValueError: If data processing fails
         """
-        async with JamfProClient(self.server, self.credentials) as client:
-            response = await client.classic_api_request("get", f"departments/id/{department_id}")
-            data = await client.parse_json_response(response)
-            return data.get("department", {})
+        response = await self.client.async_classic_api_request(
+            "get", f"departments/id/{department_id}"
+        )
+        data = response.json()
+        return data.get("department", {})
 
     async def get_network_segments(self) -> list[dict[str, Any]]:
         """
@@ -601,10 +649,9 @@ class JamfApi:
         :raises ConnectionError: If API request fails
         :raises ValueError: If data processing fails
         """
-        async with JamfProClient(self.server, self.credentials) as client:
-            response = await client.classic_api_request("get", "networksegments")
-            data = await client.parse_json_response(response)
-            return data.get("network_segments", [])
+        response = await self.client.async_classic_api_request("get", "networksegments")
+        data = response.json()
+        return data.get("network_segments", [])
 
     async def get_network_segment_details(self, segment_id: int) -> dict[str, Any]:
         """
@@ -617,10 +664,11 @@ class JamfApi:
         :raises ConnectionError: If API request fails
         :raises ValueError: If data processing fails
         """
-        async with JamfProClient(self.server, self.credentials) as client:
-            response = await client.classic_api_request("get", f"networksegments/id/{segment_id}")
-            data = await client.parse_json_response(response)
-            return data.get("network_segment", {})
+        response = await self.client.async_classic_api_request(
+            "get", f"networksegments/id/{segment_id}"
+        )
+        data = response.json()
+        return data.get("network_segment", {})
 
     async def get_patch_software_titles(self) -> list[dict[str, Any]]:
         """
@@ -631,9 +679,10 @@ class JamfApi:
         :raises ConnectionError: If API request fails
         :raises ValueError: If data processing fails
         """
-        async with JamfProClient(self.server, self.credentials) as client:
-            response = await client.pro_api_request("get", "v2/patch-software-title-configurations")
-            return await client.parse_json_response(response)
+        response = await self.client.async_pro_api_request(
+            "get", "v2/patch-software-title-configurations"
+        )
+        return response.json()
 
     async def get_patch_software_title_details(self, title_id: int) -> dict[str, Any]:
         """
@@ -646,11 +695,10 @@ class JamfApi:
         :raises ConnectionError: If API request fails
         :raises ValueError: If data processing fails
         """
-        async with JamfProClient(self.server, self.credentials) as client:
-            response = await client.classic_api_request(
-                "get", f"v2/patch-software-title-configurations/{title_id}"
-            )
-            return await client.parse_json_response(response)
+        response = await self.client.async_classic_api_request(
+            "get", f"v2/patch-software-title-configurations/{title_id}"
+        )
+        return response.json()
 
     async def get_patch_policies(self) -> list[dict[str, Any]]:
         """
@@ -661,10 +709,9 @@ class JamfApi:
         :raises ConnectionError: If API request fails
         :raises ValueError: If data processing fails
         """
-        async with JamfProClient(self.server, self.credentials) as client:
-            response = await client.pro_api_request("get", "v2/patch-policies")
-            data = await client.parse_json_response(response)
-            return data.get("results", [])
+        response = await self.client.async_pro_api_request("get", "v2/patch-policies")
+        data = response.json()
+        return data.get("results", [])
 
     async def get_categories(self) -> list[dict[str, Any]]:
         """
@@ -675,10 +722,9 @@ class JamfApi:
         :raises ConnectionError: If API request fails
         :raises ValueError: If data processing fails
         """
-        async with JamfProClient(self.server, self.credentials) as client:
-            response = await client.classic_api_request("get", "categories")
-            data = await client.parse_json_response(response)
-            return data.get("categories", [])
+        response = await self.client.async_classic_api_request("get", "categories")
+        data = response.json()
+        return data.get("categories", [])
 
     async def get_category_details(self, category_id: int) -> dict[str, Any]:
         """
@@ -691,10 +737,11 @@ class JamfApi:
         :raises ConnectionError: If API request fails
         :raises ValueError: If data processing fails
         """
-        async with JamfProClient(self.server, self.credentials) as client:
-            response = await client.classic_api_request("get", f"categories/id/{category_id}")
-            data = await client.parse_json_response(response)
-            return data.get("category", {})
+        response = await self.client.async_classic_api_request(
+            "get", f"categories/id/{category_id}"
+        )
+        data = response.json()
+        return data.get("category", {})
 
     async def get_sites(self) -> list[dict[str, Any]]:
         """
@@ -705,10 +752,9 @@ class JamfApi:
         :raises ConnectionError: If API request fails
         :raises ValueError: If data processing fails
         """
-        async with JamfProClient(self.server, self.credentials) as client:
-            response = await client.classic_api_request("get", "sites")
-            data = await client.parse_json_response(response)
-            return data.get("sites", [])
+        response = await self.client.async_classic_api_request("get", "sites")
+        data = response.json()
+        return data.get("sites", [])
 
     async def get_site_details(self, site_id: int) -> dict[str, Any]:
         """
@@ -721,10 +767,9 @@ class JamfApi:
         :raises ConnectionError: If API request fails
         :raises ValueError: If data processing fails
         """
-        async with JamfProClient(self.server, self.credentials) as client:
-            response = await client.classic_api_request("get", f"sites/id/{site_id}")
-            data = await client.parse_json_response(response)
-            return data.get("site", {})
+        response = await self.client.async_classic_api_request("get", f"sites/id/{site_id}")
+        data = response.json()
+        return data.get("site", {})
 
     async def get_advanced_computer_searches(self) -> list[dict[str, Any]]:
         """
@@ -735,10 +780,9 @@ class JamfApi:
         :raises ConnectionError: If API request fails
         :raises ValueError: If data processing fails
         """
-        async with JamfProClient(self.server, self.credentials) as client:
-            response = await client.classic_api_request("get", "advancedcomputersearches")
-            data = await client.parse_json_response(response)
-            return data.get("advanced_computer_searches", [])
+        response = await self.client.async_classic_api_request("get", "advancedcomputersearches")
+        data = response.json()
+        return data.get("advanced_computer_searches", [])
 
     async def get_advanced_computer_search_details(self, search_id: int) -> dict[str, Any]:
         """
@@ -751,12 +795,11 @@ class JamfApi:
         :raises ConnectionError: If API request fails
         :raises ValueError: If data processing fails
         """
-        async with JamfProClient(self.server, self.credentials) as client:
-            response = await client.classic_api_request(
-                "get", f"advancedcomputersearches/id/{search_id}"
-            )
-            data = await client.parse_json_response(response)
-            return data.get("advanced_computer_search", {})
+        response = await self.client.async_classic_api_request(
+            "get", f"advancedcomputersearches/id/{search_id}"
+        )
+        data = response.json()
+        return data.get("advanced_computer_search", {})
 
     async def get_restricted_software(self) -> list[dict[str, Any]]:
         """
@@ -767,10 +810,9 @@ class JamfApi:
         :raises ConnectionError: If API request fails
         :raises ValueError: If data processing fails
         """
-        async with JamfProClient(self.server, self.credentials) as client:
-            response = await client.classic_api_request("get", "restrictedsoftware")
-            data = await client.parse_json_response(response)
-            return data.get("restricted_software", [])
+        response = await self.client.async_classic_api_request("get", "restrictedsoftware")
+        data = response.json()
+        return data.get("restricted_software", [])
 
     async def get_restricted_software_details(self, software_id: int) -> dict[str, Any]:
         """
@@ -783,12 +825,11 @@ class JamfApi:
         :raises ConnectionError: If API request fails
         :raises ValueError: If data processing fails
         """
-        async with JamfProClient(self.server, self.credentials) as client:
-            response = await client.classic_api_request(
-                "get", f"restrictedsoftware/id/{software_id}"
-            )
-            data = await client.parse_json_response(response)
-            return data.get("restricted_software", {})
+        response = await self.client.async_classic_api_request(
+            "get", f"restrictedsoftware/id/{software_id}"
+        )
+        data = response.json()
+        return data.get("restricted_software", {})
 
     async def get_licensed_software(self) -> list[dict[str, Any]]:
         """
@@ -799,10 +840,9 @@ class JamfApi:
         :raises ConnectionError: If API request fails
         :raises ValueError: If data processing fails
         """
-        async with JamfProClient(self.server, self.credentials) as client:
-            response = await client.classic_api_request("get", "licensedsoftware")
-            data = await client.parse_json_response(response)
-            return data.get("licensed_software", [])
+        response = await self.client.async_classic_api_request("get", "licensedsoftware")
+        data = response.json()
+        return data.get("licensed_software", [])
 
     async def get_licensed_software_details(self, software_id: int) -> dict[str, Any]:
         """
@@ -815,10 +855,11 @@ class JamfApi:
         :raises ConnectionError: If API request fails
         :raises ValueError: If data processing fails
         """
-        async with JamfProClient(self.server, self.credentials) as client:
-            response = await client.classic_api_request("get", f"licensedsoftware/id/{software_id}")
-            data = await client.parse_json_response(response)
-            return data.get("licensed_software", {})
+        response = await self.client.async_classic_api_request(
+            "get", f"licensedsoftware/id/{software_id}"
+        )
+        data = response.json()
+        return data.get("licensed_software", {})
 
     async def get_ldap_servers(self) -> list[dict[str, Any]]:
         """
@@ -829,10 +870,9 @@ class JamfApi:
         :raises ConnectionError: If API request fails
         :raises ValueError: If data processing fails
         """
-        async with JamfProClient(self.server, self.credentials) as client:
-            response = await client.classic_api_request("get", "ldapservers")
-            data = await client.parse_json_response(response)
-            return data.get("ldap_servers", [])
+        response = await self.client.async_classic_api_request("get", "ldapservers")
+        data = response.json()
+        return data.get("ldap_servers", [])
 
     async def get_ldap_server_details(self, server_id: int) -> dict[str, Any]:
         """
@@ -845,10 +885,9 @@ class JamfApi:
         :raises ConnectionError: If API request fails
         :raises ValueError: If data processing fails
         """
-        async with JamfProClient(self.server, self.credentials) as client:
-            response = await client.classic_api_request("get", f"ldapservers/id/{server_id}")
-            data = await client.parse_json_response(response)
-            return data.get("ldap_server", {})
+        response = await self.client.async_classic_api_request("get", f"ldapservers/id/{server_id}")
+        data = response.json()
+        return data.get("ldap_server", {})
 
     async def get_directory_bindings(self) -> list[dict[str, Any]]:
         """
@@ -859,10 +898,9 @@ class JamfApi:
         :raises ConnectionError: If API request fails
         :raises ValueError: If data processing fails
         """
-        async with JamfProClient(self.server, self.credentials) as client:
-            response = await client.classic_api_request("get", "directorybindings")
-            data = await client.parse_json_response(response)
-            return data.get("directory_bindings", [])
+        response = await self.client.async_classic_api_request("get", "directorybindings")
+        data = response.json()
+        return data.get("directory_bindings", [])
 
     async def get_directory_binding_details(self, binding_id: int) -> dict[str, Any]:
         """
@@ -875,10 +913,11 @@ class JamfApi:
         :raises ConnectionError: If API request fails
         :raises ValueError: If data processing fails
         """
-        async with JamfProClient(self.server, self.credentials) as client:
-            response = await client.classic_api_request("get", f"directorybindings/id/{binding_id}")
-            data = await client.parse_json_response(response)
-            return data.get("directory_binding", {})
+        response = await self.client.async_classic_api_request(
+            "get", f"directorybindings/id/{binding_id}"
+        )
+        data = response.json()
+        return data.get("directory_binding", {})
 
     async def get_webhooks(self) -> list[dict[str, Any]]:
         """
@@ -889,10 +928,9 @@ class JamfApi:
         :raises ConnectionError: If API request fails
         :raises ValueError: If data processing fails
         """
-        async with JamfProClient(self.server, self.credentials) as client:
-            response = await client.classic_api_request("get", "webhooks")
-            data = await client.parse_json_response(response)
-            return data.get("webhooks", [])
+        response = await self.client.async_classic_api_request("get", "webhooks")
+        data = response.json()
+        return data.get("webhooks", [])
 
     async def get_webhook_details(self, webhook_id: int) -> dict[str, Any]:
         """
@@ -905,7 +943,26 @@ class JamfApi:
         :raises ConnectionError: If API request fails
         :raises ValueError: If data processing fails
         """
-        async with JamfProClient(self.server, self.credentials) as client:
-            response = await client.classic_api_request("get", f"webhooks/id/{webhook_id}")
-            data = await client.parse_json_response(response)
-            return data.get("webhook", {})
+        response = await self.client.async_classic_api_request("get", f"webhooks/id/{webhook_id}")
+        data = response.json()
+        return data.get("webhook", {})
+
+    async def get_device_lock_pin(self, computer_id: int | str) -> dict[str, str]:
+        """
+        Get the 6-digit PIN code used to lock a device.
+
+        :param computer_id: The JSS ID of the computer that was locked
+        :type computer_id: int | str
+        :return: The API response containing the pin code used to lock the device
+        :rtype: dict[str, str]
+        """
+        response = await self.client.async_pro_api_request(
+            "get", f"v3/computers-inventory/{str(computer_id)}/view-device-lock-pin"
+        )
+        return response.json()
+
+    async def close(self) -> None:
+        """
+        Close the underlying HTTP client.
+        """
+        await self.client.close()
