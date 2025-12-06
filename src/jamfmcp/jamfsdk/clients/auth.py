@@ -30,7 +30,7 @@ if TYPE_CHECKING:
 from ..exceptions import CredentialsError
 from ..models.client import AccessToken
 
-logger = logging.getLogger("jamf_pro_sdk")
+logger = logging.getLogger("jamfsdk")
 
 
 class CredentialsProvider:

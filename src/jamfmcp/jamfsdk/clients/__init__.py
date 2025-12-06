@@ -31,7 +31,7 @@ if TYPE_CHECKING:
     from ..clients.jcds2 import AsyncJCDS2
     from ..clients.pro_api import AsyncProApi
 
-logger = logging.getLogger("jamf_pro_sdk")
+logger = logging.getLogger("jamfsdk")
 
 
 class JamfProClient:

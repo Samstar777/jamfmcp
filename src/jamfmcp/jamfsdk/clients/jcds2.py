@@ -26,8 +26,7 @@ if TYPE_CHECKING:
 
 CHUNK_SIZE = 1024 * 1024 * 20  # 20 MB
 
-# TODO: CHANGE ALL LOGGERS
-logger = logging.getLogger("jamf_pro_sdk")
+logger = logging.getLogger("jamfsdk")
 
 
 class JCDS2FileExistsError(Exception):
