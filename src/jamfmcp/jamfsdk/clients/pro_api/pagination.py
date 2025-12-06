@@ -1,13 +1,20 @@
 from __future__ import annotations
 
+import asyncio
 import math
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Iterable, Iterator
+from typing import (
+    TYPE_CHECKING,
+    AsyncIterator,
+    Iterable,
+    Iterator,
+    Type,
+)
 
 from pydantic import BaseModel
 
 if TYPE_CHECKING:
-    from . import ProApi
+    from . import AsyncProApi, ProApi
 
 
 # QUERY FILTERING
@@ -146,7 +153,7 @@ class Paginator:
         self,
         api_client: ProApi,
         resource_path: str,
-        return_model: type[BaseModel],
+        return_model: Type[BaseModel],
         start_page: int = 0,
         end_page: int | None = None,
         page_size: int = 100,
@@ -154,8 +161,7 @@ class Paginator:
         filter_expression: FilterExpression | None = None,
         extra_params: dict[str, str] | None = None,
     ):
-        """
-        A paginator for the Jamf Pro API. A paginator automatically iterates over an API if
+        """A paginator for the Jamf Pro API. A paginator automatically iterates over an API if
         multiple unreturned pages are detected in the response. Paginated requests are performed
         concurrently.
 
@@ -199,7 +205,146 @@ class Paginator:
 
         :param extra_params: (optional) A dictionary of key-value pairs that will be added to the
             query string parameters of the requests.
-        :type extra_params: dict[str, str]
+        :type extra_params: Dict[str, str]
+
+        """
+        self._api_client = api_client
+        self.resource_path = resource_path
+        self.return_model = return_model
+        self.start_page = start_page
+        self.end_page = end_page
+        self.page_size = page_size
+        self.sort_expression = sort_expression
+        self.filter_expression = filter_expression
+        self.extra_params = extra_params
+
+    def _paginated_request(self, page: int) -> Page:
+        query_params: dict = {"page": page, "page-size": self.page_size}
+        if self.sort_expression:
+            query_params["sort"] = str(self.sort_expression)
+        if self.filter_expression:
+            query_params["filter"] = str(self.filter_expression)
+        if self.extra_params:
+            query_params.update(self.extra_params)
+
+        response = self._api_client.api_request(
+            method="get", resource_path=self.resource_path, query_params=query_params
+        ).json()
+
+        return Page(
+            page=page,
+            page_count=len(response["results"]),
+            total_count=response["totalCount"],
+            results=(
+                [self.return_model.model_validate(i) for i in response["results"]]
+                if self.return_model
+                else response["results"]
+            ),
+        )
+
+    def _request(self) -> Iterator[Page]:
+        first_page = self._paginated_request(page=self.start_page)
+        yield first_page
+
+        total_count = (
+            min(first_page.total_count, (self.end_page + 1) * self.page_size)
+            if self.end_page
+            else first_page.total_count
+        )
+
+        if total_count > (results_count := len(first_page.results)):
+            for page in self._api_client.concurrent_api_requests(
+                self._paginated_request,
+                [
+                    {"page": i}
+                    for i in range(
+                        self.start_page + 1,
+                        math.ceil((total_count - results_count) / self.page_size) + 1,
+                    )
+                ],
+            ):
+                yield page
+
+    def __call__(self, return_generator: bool = True) -> list | Iterator[Page]:
+        """Call the instantiated paginator to return results.
+
+        :param return_generator: If ``True`` a generator is returned to iterate over pages. If
+            ``False`` the results for all pages will be returned in a single list response.
+        :type return_generator: bool
+
+        :return: An iterator that yields :class:`~Page` objects, or a list of responses if
+            ``return_generator`` is ``False``.
+        :rtype: list | Iterator[Page]]
+        """
+        generator = self._request()
+        if return_generator:
+            return generator
+        else:
+            results = []
+            for i in sorted([p for p in generator], key=lambda x: x.page):
+                results.extend(i.results)
+
+            return results
+
+
+class AsyncPaginator:
+    def __init__(
+        self,
+        api_client: "AsyncProApi",
+        resource_path: str,
+        return_model: Type[BaseModel],
+        start_page: int = 0,
+        end_page: int | None = None,
+        page_size: int = 100,
+        sort_expression: SortExpression | None = None,
+        filter_expression: FilterExpression | None = None,
+        extra_params: dict[str, str] | None = None,
+    ):
+        """An async paginator for the Jamf Pro API. A paginator automatically iterates over an API if
+        multiple unreturned pages are detected in the response. Paginated requests are performed
+        concurrently using asyncio.
+
+        :param api_client: An async Jamf Pro API client.
+        :type api_client: AsyncProApi
+
+        :param resource_path: The API resource path the paginator will make requests to. This path
+            should begin with the API version and not the ``/api`` base path.
+        :type resource_path: str
+
+        :param return_model: A Pydantic model to parse the results of the request as. If not set
+            the raw JSON response is returned.
+        :type return_model: Type[BaseModel]
+
+        :param start_page: (optional) The page to begin returning results from. Generally this value
+            should be left at the default (``0``).
+
+            .. note::
+
+                Pages in the Pro API are zero-indexed. In a response that includes 10 pages the first
+                page is ``0`` and the last page is ``9``.
+
+        :type start_page: int
+
+        :param end_page: (optional) The page number to stop pagination on. The ``end_page`` argument
+            allows for retrieving page ranges (e.g. 2 - 4) or a single page result by using the same
+            number for both start and end values.
+        :type start_page: int
+
+        :param page_size: (optional) The number of results to include in each requested page. The
+            default value is ``100`` and the maximum value is ``2000``.
+        :type page_size: int
+
+        :param sort_expression: (optional) The sort fields to apply to the request. See the
+            documentation for :ref:`Pro API Sorting` for more information.
+        :type sort_expression: SortExpression
+
+        :param filter_expression: (optional) The filter expression to apply to the request. See the
+            documentation for :ref:`Pro API Filtering` for more information.
+        :type filter_expression: FilterExpression
+
+        :param extra_params: (optional) A dictionary of key-value pairs that will be added to the
+            query string parameters of the requests.
+        :type extra_params: Dict[str, str]
 
         """
         self._api_client = api_client
@@ -213,15 +358,6 @@ class Paginator:
         self.extra_params = extra_params
 
     async def _paginated_request(self, page: int) -> Page:
-        """
-        Make a paginated request to the API.
-
-        :param page: The page number to request.
-        :type page: int
-
-        :return: A Page object containing the results.
-        :rtype: Page
-        """
         query_params: dict = {"page": page, "page-size": self.page_size}
         if self.sort_expression:
             query_params["sort"] = str(self.sort_expression)
@@ -230,29 +366,23 @@ class Paginator:
         if self.extra_params:
             query_params.update(self.extra_params)
 
-        resp = await self._api_client.api_request(
+        response = await self._api_client.api_request(
             method="get", resource_path=self.resource_path, query_params=query_params
         )
-        response = resp.json()
+        response_data = response.json()
 
         return Page(
             page=page,
-            page_count=len(response["results"]),
-            total_count=response["totalCount"],
+            page_count=len(response_data["results"]),
+            total_count=response_data["totalCount"],
             results=(
-                [self.return_model.model_validate(i) for i in response["results"]]
+                [self.return_model.model_validate(i) for i in response_data["results"]]
                 if self.return_model
-                else response["results"]
+                else response_data["results"]
             ),
         )
 
-    async def _request(self) -> Iterator[Page]:
-        """
-        Execute paginated requests and yield Page objects.
-
-        :return: An iterator that yields Page objects.
-        :rtype: Iterator[Page]
-        """
+    async def _request(self) -> AsyncIterator[Page]:
         first_page = await self._paginated_request(page=self.start_page)
         yield first_page
 
@@ -263,29 +393,32 @@ class Paginator:
         )
 
         if total_count > (results_count := len(first_page.results)):
-            async for page in await self._api_client.concurrent_api_requests(
-                self._paginated_request,
-                [
-                    {"page": i}
-                    for i in range(
-                        self.start_page + 1,
-                        math.ceil((total_count - results_count) / self.page_size) + 1,
-                    )
-                ],
-            ):
+            remaining_pages = [
+                i
+                for i in range(
+                    self.start_page + 1,
+                    math.ceil((total_count - results_count) / self.page_size) + 1,
+                )
+            ]
+
+            # Use asyncio.gather for concurrent page requests
+            pages = await asyncio.gather(
+                *[self._paginated_request(page=i) for i in remaining_pages]
+            )
+
+            for page in sorted(pages, key=lambda x: x.page):
                 yield page
 
-    async def __call__(self, return_generator: bool = True) -> list | Iterator[Page]:
-        """
-        Call the instantiated paginator to return results.
+    async def __call__(self, return_generator: bool = True) -> list | AsyncIterator[Page]:
+        """Call the instantiated async paginator to return results.
 
-        :param return_generator: If ``True`` a generator is returned to iterate over pages. If
+        :param return_generator: If ``True`` an async generator is returned to iterate over pages. If
             ``False`` the results for all pages will be returned in a single list response.
         :type return_generator: bool
 
-        :return: An iterator that yields :class:`~Page` objects, or a list of responses if
+        :return: An async iterator that yields :class:`~Page` objects, or a list of responses if
             ``return_generator`` is ``False``.
-        :rtype: list | Iterator[Page]
+        :rtype: list | AsyncIterator[Page]
         """
         generator = self._request()
         if return_generator:
