@@ -48,6 +48,7 @@ dev = [
     "sphinx-togglebutton",
     "shibuya>=2025.11.10",
     "sphinx-iconify>=0.2.1",
+    "boto3>=1.42.4",
 ]
 
 [build-system]
