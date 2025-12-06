@@ -947,6 +947,20 @@ class JamfApi:
         data = response.json()
         return data.get("webhook", {})
 
+    async def get_device_lock_pin(self, computer_id: int | str) -> dict[str, str]:
+        """
+        Get the 6-digit PIN code used to lock a device.
+
+        :param computer_id: The JSS ID of the computer that was locked
+        :type computer_id: int | str
+        :return: The API response containing the pin code used to lock the device
+        :rtype: dict[str, str]
+        """
+        response = await self.client.async_pro_api_request(
+            "get", f"v3/computers-inventory/{str(computer_id)}/view-device-lock-pin"
+        )
+        return response.json()
+
     async def close(self) -> None:
         """
         Close the underlying HTTP client.
