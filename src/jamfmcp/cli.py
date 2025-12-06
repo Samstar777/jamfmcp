@@ -38,15 +38,15 @@ async def validate_jamf_connection(url: str, credentials: dict[str, str]) -> boo
     # Simple API call to verify connection
     # Note: pro_api_request already prepends /api/ to the resource path
     try:
-        client = AsyncJamfProClient(
+        async with AsyncJamfProClient(
             server=url,
             credentials=ApiClientCredentialsProvider(
                 client_id=credentials["JAMF_CLIENT_ID"],
                 client_secret=credentials["JAMF_CLIENT_SECRET"],
             ),
-        )
-        response = await client.async_pro_api_request("get", "v1/auth")
-        return response.status_code == 200
+        ) as client:
+            response = await client.async_pro_api_request("get", "v1/auth")
+            return response.status_code == 200
     except Exception as e:
         click.echo(click.style(f"Connection failed: {str(e)}", fg="red"))
         return False
