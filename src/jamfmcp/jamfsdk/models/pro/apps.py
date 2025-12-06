@@ -122,7 +122,7 @@ class SelfServiceSettings(JamfBaseModel):
     include_in_featured_category: bool = Field(default=False, alias="includeInFeaturedCategory")
     include_in_compliance_category: bool = Field(default=False, alias="includeInComplianceCategory")
     force_view_description: bool = Field(default=False, alias="forceViewDescription")
-    description: str = ""
+    description: str | None = None
     categories: list[SelfServiceCategory] = Field(default_factory=list)
 
 
