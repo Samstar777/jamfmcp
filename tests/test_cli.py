@@ -96,19 +96,17 @@ class TestHelperFunctions:
         :param mocker: Pytest mocker fixture
         :type mocker: MockerFixture
         """
-        # Mock JamfAuth
-        mock_auth = mocker.patch("jamfmcp.cli.JamfAuth")
-        mock_auth_instance = MagicMock()
-        mock_auth.return_value = mock_auth_instance
-        mock_auth_instance.server = "https://example.jamfcloud.com"
-        mock_auth_instance.get_credentials_provider.return_value = MagicMock()
-
-        # Mock JamfProClient (imported inside the function)
-        mock_client_class = mocker.patch("jamfmcp.jamfsdk.JamfProClient")
+        # Mock AsyncJamfProClient
         mock_client = AsyncMock()
-        mock_client_class.return_value.__aenter__.return_value = mock_client
         mock_response = MagicMock(status_code=200)
-        mock_client.pro_api_request.return_value = mock_response
+        mock_client.async_pro_api_request.return_value = mock_response
+
+        mock_client_class = mocker.patch("jamfmcp.cli.AsyncJamfProClient")
+        mock_client_class.return_value.__aenter__.return_value = mock_client
+        mock_client_class.return_value.__aexit__.return_value = None
+
+        # Mock ApiClientCredentialsProvider
+        mock_credentials = mocker.patch("jamfmcp.cli.ApiClientCredentialsProvider")
 
         result = await validate_jamf_connection(
             "https://example.jamfcloud.com",
@@ -116,12 +114,11 @@ class TestHelperFunctions:
         )
 
         assert result is True
-        mock_auth.assert_called_once_with(
-            server="https://example.jamfcloud.com",
+        mock_credentials.assert_called_once_with(
             client_id="client123",
             client_secret="secret456",
         )
-        mock_client.pro_api_request.assert_called_once_with("get", "v1/auth")
+        mock_client.async_pro_api_request.assert_called_once_with("get", "v1/auth")
 
     @pytest.mark.asyncio
     async def test_validate_jamf_connection_failure(self, mocker: MockerFixture) -> None:
@@ -131,9 +128,9 @@ class TestHelperFunctions:
         :param mocker: Pytest mocker fixture
         :type mocker: MockerFixture
         """
-        # Mock JamfAuth to raise an exception
-        mock_auth = mocker.patch("jamfmcp.cli.JamfAuth")
-        mock_auth.side_effect = Exception("Connection failed")
+        # Mock AsyncJamfProClient to raise an exception on context entry
+        mock_client_class = mocker.patch("jamfmcp.cli.AsyncJamfProClient")
+        mock_client_class.return_value.__aenter__.side_effect = Exception("Connection failed")
 
         # Mock click.echo to capture output
         mock_echo = mocker.patch("jamfmcp.cli.click.echo")

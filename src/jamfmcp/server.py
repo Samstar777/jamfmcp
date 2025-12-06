@@ -21,7 +21,6 @@ from typing import Any
 from fastmcp import Context, FastMCP
 
 from jamfmcp.api import JamfApi
-from jamfmcp.auth import JamfAuth
 from jamfmcp.health_analyzer import HealthAnalyzer
 from jamfmcp.jamfsdk.clients.pro_api.pagination import FilterField
 
@@ -36,11 +35,13 @@ logger = logging.getLogger(__name__)
 @asynccontextmanager
 async def lifespan(app: FastMCP):
     """Initialize resources on startup, cleanup on shutdown."""
-    auth = JamfAuth()
-    jamf_api = JamfApi(auth)
+    jamf_api = JamfApi()
     app.jamf_api = jamf_api
 
-    yield
+    try:
+        yield
+    finally:
+        await jamf_api.close()
 
 
 # Create server and configurations
