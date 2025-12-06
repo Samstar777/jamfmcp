@@ -724,3 +724,7 @@ class AsyncJamfProClient:
                 yield return_model.model_validate(response_data)
             else:
                 yield result
+
+    async def close(self) -> None:
+        """Close the underlying HTTP client."""
+        await self.async_client.aclose()
