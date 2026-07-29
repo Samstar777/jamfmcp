@@ -161,6 +161,11 @@ For OAuth:
 - `JAMF_CLIENT_ID`: OAuth client ID
 - `JAMF_CLIENT_SECRET`: OAuth client secret
 
+Optional:
+- `JAMF_CA_BUNDLE`: Path to a PEM file of additional CA certificates, appended to the `certifi`
+  trust store. Needed when a TLS-inspecting proxy re-signs traffic with an internal root CA.
+  Validated at startup by `JamfApi._resolve_ca_cert_bundle`; invalid paths raise `ValueError`.
+
 ## Important Notes
 
 - The `jamfsdk/` directory is an embedded SDK and is excluded from test coverage

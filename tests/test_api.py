@@ -5,7 +5,8 @@ Tests verify that the JamfApi class properly manages
 a shared AsyncJamfProClient instance for connection reuse.
 """
 
-from typing import TYPE_CHECKING
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -300,6 +301,211 @@ class TestJamfApiUrlParsing:
         )
 
         assert api.server == "test.jamfcloud.com"
+
+
+class TestJamfApiCaCertBundle:
+    """
+    Tests for CA cert bundle configuration in JamfApi.
+
+    Verifies that an additional CA trust bundle can be supplied either directly or via
+    the ``JAMF_CA_BUNDLE`` environment variable, and that invalid paths are rejected
+    with a clear error at initialization.
+    """
+
+    @staticmethod
+    def _make_api(mocker: "MockerFixture", **kwargs: Any) -> tuple[Any, MagicMock]:
+        """
+        Build a JamfApi with the SDK client patched out.
+
+        :param mocker: Pytest mocker fixture
+        :type mocker: MockerFixture
+        :param kwargs: Extra keyword arguments forwarded to JamfApi
+        :return: The constructed JamfApi and the patched client class
+        :rtype: tuple[Any, MagicMock]
+        """
+        mock_client_class = mocker.patch("jamfmcp.api.AsyncJamfProClient")
+        mocker.patch("jamfmcp.api.ApiClientCredentialsProvider")
+
+        from jamfmcp.api import JamfApi
+
+        api = JamfApi(
+            server="test.jamfcloud.com",
+            client_id="test-client-id",
+            client_secret="test-client-secret",
+            **kwargs,
+        )
+        return api, mock_client_class
+
+    def test_no_bundle_passes_no_session_config(
+        self, mocker: "MockerFixture", monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """
+        Test that omitting a CA bundle leaves the SDK session config at its default.
+
+        :param mocker: Pytest mocker fixture
+        :type mocker: MockerFixture
+        :param monkeypatch: Pytest monkeypatch fixture
+        :type monkeypatch: pytest.MonkeyPatch
+        """
+        monkeypatch.delenv("JAMF_CA_BUNDLE", raising=False)
+
+        api, mock_client_class = self._make_api(mocker)
+
+        assert api.ca_cert_bundle is None
+        assert mock_client_class.call_args.kwargs["session_config"] is None
+
+    def test_explicit_bundle_is_passed_to_session_config(
+        self, mocker: "MockerFixture", tmp_path: Path
+    ) -> None:
+        """
+        Test that an explicit CA bundle path reaches the SDK session config.
+
+        :param mocker: Pytest mocker fixture
+        :type mocker: MockerFixture
+        :param tmp_path: Pytest temporary directory fixture
+        :type tmp_path: Path
+        """
+        bundle = tmp_path / "corp-ca.pem"
+        bundle.write_text("-----BEGIN CERTIFICATE-----\n")
+
+        api, mock_client_class = self._make_api(mocker, ca_cert_bundle=str(bundle))
+
+        assert api.ca_cert_bundle == bundle.resolve()
+        session_config = mock_client_class.call_args.kwargs["session_config"]
+        assert session_config is not None
+        assert session_config.ca_cert_bundle == bundle.resolve()
+        assert session_config.verify is True
+
+    def test_bundle_read_from_env(
+        self, mocker: "MockerFixture", monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """
+        Test that JAMF_CA_BUNDLE is honored when no path is passed directly.
+
+        :param mocker: Pytest mocker fixture
+        :type mocker: MockerFixture
+        :param monkeypatch: Pytest monkeypatch fixture
+        :type monkeypatch: pytest.MonkeyPatch
+        :param tmp_path: Pytest temporary directory fixture
+        :type tmp_path: Path
+        """
+        bundle = tmp_path / "corp-ca.pem"
+        bundle.write_text("-----BEGIN CERTIFICATE-----\n")
+        monkeypatch.setenv("JAMF_CA_BUNDLE", str(bundle))
+
+        api, mock_client_class = self._make_api(mocker)
+
+        assert api.ca_cert_bundle == bundle.resolve()
+        assert (
+            mock_client_class.call_args.kwargs["session_config"].ca_cert_bundle == bundle.resolve()
+        )
+
+    def test_explicit_bundle_overrides_env(
+        self, mocker: "MockerFixture", monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """
+        Test that an explicit path takes precedence over JAMF_CA_BUNDLE.
+
+        :param mocker: Pytest mocker fixture
+        :type mocker: MockerFixture
+        :param monkeypatch: Pytest monkeypatch fixture
+        :type monkeypatch: pytest.MonkeyPatch
+        :param tmp_path: Pytest temporary directory fixture
+        :type tmp_path: Path
+        """
+        env_bundle = tmp_path / "env-ca.pem"
+        env_bundle.write_text("-----BEGIN CERTIFICATE-----\n")
+        arg_bundle = tmp_path / "arg-ca.pem"
+        arg_bundle.write_text("-----BEGIN CERTIFICATE-----\n")
+        monkeypatch.setenv("JAMF_CA_BUNDLE", str(env_bundle))
+
+        api, _ = self._make_api(mocker, ca_cert_bundle=str(arg_bundle))
+
+        assert api.ca_cert_bundle == arg_bundle.resolve()
+
+    def test_empty_env_value_is_ignored(
+        self, mocker: "MockerFixture", monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """
+        Test that a blank JAMF_CA_BUNDLE is treated as unset rather than an error.
+
+        :param mocker: Pytest mocker fixture
+        :type mocker: MockerFixture
+        :param monkeypatch: Pytest monkeypatch fixture
+        :type monkeypatch: pytest.MonkeyPatch
+        """
+        monkeypatch.setenv("JAMF_CA_BUNDLE", "   ")
+
+        api, mock_client_class = self._make_api(mocker)
+
+        assert api.ca_cert_bundle is None
+        assert mock_client_class.call_args.kwargs["session_config"] is None
+
+    def test_missing_bundle_raises(self, mocker: "MockerFixture", tmp_path: Path) -> None:
+        """
+        Test that a nonexistent CA bundle path raises a clear ValueError.
+
+        :param mocker: Pytest mocker fixture
+        :type mocker: MockerFixture
+        :param tmp_path: Pytest temporary directory fixture
+        :type tmp_path: Path
+        """
+        missing = tmp_path / "nope.pem"
+
+        with pytest.raises(ValueError, match="CA cert bundle not found"):
+            self._make_api(mocker, ca_cert_bundle=str(missing))
+
+    def test_directory_bundle_raises(self, mocker: "MockerFixture", tmp_path: Path) -> None:
+        """
+        Test that pointing JAMF_CA_BUNDLE at a directory raises a ValueError.
+
+        :param mocker: Pytest mocker fixture
+        :type mocker: MockerFixture
+        :param tmp_path: Pytest temporary directory fixture
+        :type tmp_path: Path
+        """
+        with pytest.raises(ValueError, match="not a file"):
+            self._make_api(mocker, ca_cert_bundle=str(tmp_path))
+
+    def test_unreadable_bundle_raises(self, mocker: "MockerFixture", tmp_path: Path) -> None:
+        """
+        Test that an unreadable CA bundle raises a ValueError.
+
+        :param mocker: Pytest mocker fixture
+        :type mocker: MockerFixture
+        :param tmp_path: Pytest temporary directory fixture
+        :type tmp_path: Path
+        """
+        bundle = tmp_path / "locked-ca.pem"
+        bundle.write_text("-----BEGIN CERTIFICATE-----\n")
+        bundle.chmod(0o000)
+
+        try:
+            with pytest.raises(ValueError, match="not readable"):
+                self._make_api(mocker, ca_cert_bundle=str(bundle))
+        finally:
+            bundle.chmod(0o600)
+
+    def test_user_path_is_expanded(
+        self, mocker: "MockerFixture", monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """
+        Test that a ``~``-prefixed CA bundle path is expanded to the user's home.
+
+        :param mocker: Pytest mocker fixture
+        :type mocker: MockerFixture
+        :param monkeypatch: Pytest monkeypatch fixture
+        :type monkeypatch: pytest.MonkeyPatch
+        :param tmp_path: Pytest temporary directory fixture
+        :type tmp_path: Path
+        """
+        monkeypatch.setenv("HOME", str(tmp_path))
+        bundle = tmp_path / "corp-ca.pem"
+        bundle.write_text("-----BEGIN CERTIFICATE-----\n")
+
+        api, _ = self._make_api(mocker, ca_cert_bundle="~/corp-ca.pem")
+
+        assert api.ca_cert_bundle == bundle.resolve()
 
 
 class TestMCPServerLifespan:

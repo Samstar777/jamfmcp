@@ -1,12 +1,13 @@
 import logging
 import os
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
 import httpx
 from fastmcp import Context
 
-from jamfmcp.jamfsdk import ApiClientCredentialsProvider, AsyncJamfProClient
+from jamfmcp.jamfsdk import ApiClientCredentialsProvider, AsyncJamfProClient, SessionConfig
 from jamfmcp.jamfsdk.clients.pro_api.pagination import FilterField
 
 logger = logging.getLogger(__name__)
@@ -26,6 +27,7 @@ class JamfApi:
         server: str | None = None,
         client_id: str | None = None,
         client_secret: str | None = None,
+        ca_cert_bundle: str | Path | None = None,
     ) -> None:
         """
         Initialize the JamfApi client with authentication.
@@ -34,6 +36,7 @@ class JamfApi:
         - JAMF_URL: Jamf Pro server URL
         - JAMF_CLIENT_ID: Client ID for OAuth
         - JAMF_CLIENT_SECRET: Client secret for OAuth
+        - JAMF_CA_BUNDLE: Path to additional CA certificates (optional)
 
         :param server: Jamf Pro server URL
         :type server: str | None
@@ -41,7 +44,12 @@ class JamfApi:
         :type client_id: str | None
         :param client_secret: Client secret for OAuth
         :type client_secret: str | None
-        :raises ValueError: If required credentials are missing
+        :param ca_cert_bundle: Path to a PEM file of additional CA certificates to trust,
+            appended to the certifi trust store. Required when a TLS-inspecting proxy
+            re-signs traffic with an internal root CA.
+        :type ca_cert_bundle: str | Path | None
+        :raises ValueError: If required credentials are missing, or if the CA bundle path
+            does not exist or is not readable
         """
         raw_server = server or os.getenv("JAMF_URL")
         if not raw_server:
@@ -56,9 +64,58 @@ class JamfApi:
                 "Set JAMF_CLIENT_ID and JAMF_CLIENT_SECRET environment variables."
             )
 
-        self.client = AsyncJamfProClient(
-            self.server, ApiClientCredentialsProvider(self.client_id, self.client_secret)
+        self.ca_cert_bundle = self._resolve_ca_cert_bundle(
+            ca_cert_bundle or os.getenv("JAMF_CA_BUNDLE")
         )
+
+        session_config = None
+        if self.ca_cert_bundle:
+            session_config = SessionConfig(ca_cert_bundle=self.ca_cert_bundle)
+
+        self.client = AsyncJamfProClient(
+            self.server,
+            ApiClientCredentialsProvider(self.client_id, self.client_secret),
+            session_config=session_config,
+        )
+
+    @staticmethod
+    def _resolve_ca_cert_bundle(ca_cert_bundle: str | Path | None) -> Path | None:
+        """
+        Validate and normalize a CA cert bundle path.
+
+        Validation happens here rather than inside the SDK so a bad path surfaces as a
+        clear configuration error at startup instead of an opaque ``OSError`` raised
+        while the HTTP client is being built.
+
+        :param ca_cert_bundle: Path to a PEM file of additional CA certificates, or None
+        :type ca_cert_bundle: str | Path | None
+        :return: The expanded, absolute path, or None if no bundle was provided
+        :rtype: Path | None
+        :raises ValueError: If the path does not exist, is not a file, or is not readable
+        """
+        if ca_cert_bundle is None:
+            return None
+
+        raw_path = str(ca_cert_bundle).strip()
+        if not raw_path:
+            return None
+
+        path = Path(raw_path).expanduser()
+
+        if not path.exists():
+            raise ValueError(
+                f"CA cert bundle not found: {path}. Check the JAMF_CA_BUNDLE environment variable."
+            )
+        if not path.is_file():
+            raise ValueError(
+                f"CA cert bundle is not a file: {path}. "
+                "JAMF_CA_BUNDLE must point to a PEM file, not a directory."
+            )
+        if not os.access(path, os.R_OK):
+            raise ValueError(f"CA cert bundle is not readable: {path}. Check the file permissions.")
+
+        logger.info("Using additional CA cert bundle: %s", path)
+        return path.resolve()
 
     @staticmethod
     def _parse_server_url(url: str) -> str:

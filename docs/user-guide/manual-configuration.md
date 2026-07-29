@@ -108,6 +108,32 @@ The JSON examples below are **only** of the JamfMCP configuration. Actual MCP co
 | `JAMF_URL` | Jamf Pro server URL (include https://) | Yes | - |
 | `JAMF_CLIENT_ID` | OAuth client ID | Yes | - |
 | `JAMF_CLIENT_SECRET` | OAuth client secret | Yes | - |
+| `JAMF_CA_BUNDLE` | Path to a PEM file of additional CA certificates to trust | No | - |
+
+#### TLS-Inspecting Proxies
+
+If your network re-signs HTTPS traffic with an internal root CA (common with corporate
+proxies such as Zscaler or Netskope), requests fail with:
+
+```
+[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: self-signed certificate in certificate chain
+```
+
+The CA is trusted by macOS but not by the `certifi` trust store the client uses. Export the
+CA certificates and point `JAMF_CA_BUNDLE` at the resulting file — its contents are appended
+to `certifi`, so it should contain only the extra certificates, not a full replacement bundle:
+
+```bash
+security find-certificate -a -c "Your Org" -p /Library/Keychains/System.keychain > ~/.config/jamfmcp/corp-ca.pem
+```
+
+```json
+{
+  "env": {
+    "JAMF_CA_BUNDLE": "/Users/you/.config/jamfmcp/corp-ca.pem"
+  }
+}
+```
 
 ### Configuration File Locations
 
