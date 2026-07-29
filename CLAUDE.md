@@ -20,7 +20,7 @@ make test                 # Run all tests with verbose output
 make test-cov             # Run tests with coverage report
 make test-cov-html        # Generate HTML coverage report
 uv run pytest tests/ -v   # Direct pytest invocation
-uv run pytest tests/test_auth.py -v  # Run specific test file
+uv run pytest tests/test_api.py -v   # Run specific test file
 ```
 
 Note: The `jamfsdk` directory is excluded from test discovery and coverage reporting.
@@ -57,18 +57,19 @@ make restore              # Full cleanup (clean + flush)
 
 1. **MCP Server (`server.py`)**: FastMCP-based server exposing tools for Jamf Pro API interaction. All tools are async and handle ID parameters as strings or integers for MCP client compatibility.
 
-2. **API Client (`api.py`)**: `JamfApi` class wraps the underlying `JamfProClient` from jamfsdk. Provides high-level async methods for:
+2. **API Client (`api.py`)**: `JamfApi` class wraps the underlying `AsyncJamfProClient` from jamfsdk. Provides high-level async methods for:
    - Computer inventory and history
    - User and device lookups
    - Policy and configuration profile management
    - JCDS (Jamf Cloud Distribution Service) operations
    - Organizational data (buildings, departments, sites, network segments)
 
-3. **Authentication (`auth.py`)**: `JamfAuth` class supports two authentication methods:
-   - Basic auth (username/password) via `UserCredentialsProvider`
-   - OAuth client credentials via `ApiClientCredentialsProvider`
-   - Reads from environment variables: `JAMF_URL`, `JAMF_USERNAME`, `JAMF_PASSWORD`, `JAMF_CLIENT_ID`, `JAMF_CLIENT_SECRET`, `JAMF_AUTH_TYPE`
-   - Automatically strips whitespace and parses URLs to extract FQDN
+3. **Authentication**: There is no separate `auth.py` in `jamfmcp` — authentication is set up inline in `JamfApi.__init__` (`api.py`):
+   - OAuth client credentials only, via `ApiClientCredentialsProvider`
+   - Reads from environment variables: `JAMF_URL`, `JAMF_CLIENT_ID`, `JAMF_CLIENT_SECRET`
+   - Raises `ValueError` if the URL or either credential is missing
+   - `_parse_server_url` strips whitespace and reduces a full URL to its FQDN (the SDK expects an FQDN, not a URL)
+   - The credential provider classes themselves (including the unused `UserCredentialsProvider` for basic auth) live in the embedded SDK at `jamfsdk/clients/auth.py`
 
 4. **Health Analyzer (`health_analyzer.py`)**: Generates comprehensive health scorecards for managed computers by analyzing:
    - Security compliance (FileVault, Gatekeeper, SIP, XProtect, Firewall)
@@ -91,7 +92,7 @@ make restore              # Full cleanup (clean + flush)
 ### Key Design Patterns
 
 - **Async-first**: All API operations use `async`/`await` with `httpx.AsyncClient`
-- **Context managers**: `JamfProClient` uses `async with` for automatic session management
+- **Client lifecycle**: the server's `lifespan` context manager (`server.py`) constructs one `JamfApi`, attaches it to the FastMCP app as `mcp.jamf_api`, and awaits `JamfApi.close()` on shutdown. `AsyncJamfProClient` also supports `async with`, but the server does not use it — tools reach the shared client via `mcp.jamf_api`
 - **Error handling**: Structured error responses as dictionaries with `error` and `message` keys
 - **Type safety**: Extensive use of Pydantic models and Python 3.13 type hints
 - **ID flexibility**: MCP tools accept IDs as `str | int` since some clients serialize numbers as strings
@@ -145,21 +146,16 @@ Use `httpx.AsyncClient` (not `requests`). Only use synchronous code when require
 - Test files in `tests/` directory parallel to `src/`
 - Fixtures in `tests/fixtures/` for shared test data
 - Mock external API calls in unit tests
-- Run single test: `uv run pytest tests/test_auth.py::test_function_name -v`
+- Run single test: `uv run pytest tests/test_api.py::test_function_name -v`
 
 ## Environment Variables
 
-Required for MCP server operation:
+All three are required for MCP server operation — `JamfApi` raises `ValueError` if any is missing:
 - `JAMF_URL`: Jamf Pro server URL (FQDN or full URL)
-- `JAMF_AUTH_TYPE`: "basic" or "client_credentials" (default: "basic")
+- `JAMF_CLIENT_ID`: API client ID
+- `JAMF_CLIENT_SECRET`: API client secret
 
-For basic auth:
-- `JAMF_USERNAME`: Jamf Pro username
-- `JAMF_PASSWORD`: Jamf Pro password
-
-For OAuth:
-- `JAMF_CLIENT_ID`: OAuth client ID
-- `JAMF_CLIENT_SECRET`: OAuth client secret
+Only OAuth client credentials are supported. Basic auth (`JAMF_USERNAME` / `JAMF_PASSWORD`) and `JAMF_AUTH_TYPE` are **not** read by `jamfmcp`; the embedded SDK has a `UserCredentialsProvider`, but nothing in `jamfmcp` wires it up.
 
 ## Important Notes
 
