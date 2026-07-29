@@ -14,6 +14,8 @@ from typing import Any
 import httpx
 from pydantic import BaseModel, Field, ValidationError
 
+from jamfmcp.tls import httpx_verify
+
 logger = logging.getLogger(__name__)
 
 # Feed URL
@@ -119,7 +121,7 @@ async def get_sofa_feed() -> dict[str, Any]:
     :raises ValueError: If the response is not valid JSON
     """
     try:
-        async with httpx.AsyncClient(timeout=30.0) as client:
+        async with httpx.AsyncClient(timeout=30.0, verify=httpx_verify()) as client:
             response = await client.get(SOFA_FEED_URL, headers={"accept": "application/json"})
             response.raise_for_status()
             data = response.json()

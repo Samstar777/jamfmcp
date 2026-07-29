@@ -9,6 +9,7 @@ from fastmcp import Context
 
 from jamfmcp.jamfsdk import ApiClientCredentialsProvider, AsyncJamfProClient, SessionConfig
 from jamfmcp.jamfsdk.clients.pro_api.pagination import FilterField
+from jamfmcp.tls import resolve_ca_cert_bundle
 
 logger = logging.getLogger(__name__)
 
@@ -83,9 +84,8 @@ class JamfApi:
         """
         Validate and normalize a CA cert bundle path.
 
-        Validation happens here rather than inside the SDK so a bad path surfaces as a
-        clear configuration error at startup instead of an opaque ``OSError`` raised
-        while the HTTP client is being built.
+        Delegates to :func:`jamfmcp.tls.resolve_ca_cert_bundle` so the Jamf Pro client and
+        the SOFA feed client apply identical trust configuration.
 
         :param ca_cert_bundle: Path to a PEM file of additional CA certificates, or None
         :type ca_cert_bundle: str | Path | None
@@ -93,29 +93,10 @@ class JamfApi:
         :rtype: Path | None
         :raises ValueError: If the path does not exist, is not a file, or is not readable
         """
-        if ca_cert_bundle is None:
-            return None
-
-        raw_path = str(ca_cert_bundle).strip()
-        if not raw_path:
-            return None
-
-        path = Path(raw_path).expanduser()
-
-        if not path.exists():
-            raise ValueError(
-                f"CA cert bundle not found: {path}. Check the JAMF_CA_BUNDLE environment variable."
-            )
-        if not path.is_file():
-            raise ValueError(
-                f"CA cert bundle is not a file: {path}. "
-                "JAMF_CA_BUNDLE must point to a PEM file, not a directory."
-            )
-        if not os.access(path, os.R_OK):
-            raise ValueError(f"CA cert bundle is not readable: {path}. Check the file permissions.")
-
-        logger.info("Using additional CA cert bundle: %s", path)
-        return path.resolve()
+        resolved = resolve_ca_cert_bundle(ca_cert_bundle)
+        if resolved:
+            logger.info("Using additional CA cert bundle: %s", resolved)
+        return resolved
 
     @staticmethod
     def _parse_server_url(url: str) -> str:

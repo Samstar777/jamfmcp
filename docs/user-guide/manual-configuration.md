@@ -127,6 +127,10 @@ to `certifi`, so it should contain only the extra certificates, not a full repla
 security find-certificate -a -c "Your Org" -p /Library/Keychains/System.keychain > ~/.config/jamfmcp/corp-ca.pem
 ```
 
+The bundle applies to every outbound request, both the Jamf Pro API and the SOFA feed used
+for CVE data. Health scorecards depend on the SOFA feed, so without this they fail outright
+rather than degrading.
+
 ```json
 {
   "env": {
